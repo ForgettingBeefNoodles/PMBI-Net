@@ -1,11 +1,10 @@
-"""Isolated, resumable experiment protocol shared by TQNet and TQNet_Pyramid.
+"""Isolated, resumable experiment protocol for PMBI-Net.
 
 Uses the project's data_provider, Adam, LR function and loss. No per-epoch test
 access. Resume is transactional at EPOCH BOUNDARIES: an interrupted partial
 epoch is replayed from the last committed complete optimizer/RNG state.
 """
 import contextlib
-import copy
 import csv
 import hashlib
 import json
@@ -19,27 +18,12 @@ import traceback
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import Dataset, DataLoader
-from exp.exp_main import Exp_Main
+from data_provider.data_factory import data_provider
+from exp.exp_basic import Exp_Basic
+from models.PMBI_Net import Model
 from utils.tools import adjust_learning_rate
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def add_arguments(parser):
-    parser.add_argument('--pyramid_experiment', action='store_true', help='Use matched validation-only selection protocol for baseline')
-    parser.add_argument('--pyramid_variant', choices=['v2_full', 'baseline', 'patch_only', 'bottom_only', 'top_only', 'full', 'no_phase', 'no_patch_attention', 'parallel'], default='full')
-    parser.add_argument('--pyramid_dim', type=int, default=128)
-    parser.add_argument('--pyramid_heads', type=int, default=4)
-    parser.add_argument('--pyramid_patch_len', type=int, default=24)
-    parser.add_argument('--pyramid_patch_attention', type=int, choices=[0, 1], default=1)
-    parser.add_argument('--pyramid_expansion', type=int, default=2)
-    parser.add_argument('--pyramid_dropout', type=float, default=.1)
-    parser.add_argument('--phase_mode', choices=['original', 'calendar'], default='original')
-    parser.add_argument('--pyramid_output', default='./pyramid_runs')
-    parser.add_argument('--resume', action='store_true', help='Restore complete last committed epoch, replay any partial epoch')
-    parser.add_argument('--pyramid_checkpoint', default='', help='Explicit best.pth for test-only; configuration must match')
-    parser.add_argument('--pyramid_skip_test', action='store_true', help='Train/validate only; final test can be invoked later')
 
 
 def inside_project(value):
@@ -55,25 +39,6 @@ def file_hash(p):
         for chunk in iter(lambda: f.read(1024*1024), b''):
             h.update(chunk)
     return h.hexdigest()
-
-
-def signature(args):
-    ignore = {'is_training', 'resume', 'pyramid_checkpoint', 'pyramid_skip_test',
-              'use_gpu', 'device_ids', 'devices', 'pyramid_output', 'checkpoints'}
-    cfg = {k: v for k, v in vars(args).items() if k not in ignore}
-    cfg['root_path'] = str(inside_project(args.root_path).relative_to(ROOT))
-    cfg['data_sha256'] = file_hash(inside_project(inside_project(args.root_path)/args.data_path))
-    protected = ['models/TQNet.py', 'models/TQNet_Pyramid.py', 'exp/exp_pyramid.py',
-                 'data_provider/data_loader.py', 'data_provider/data_factory.py', 'utils/tools.py',
-                 'exp/exp_main.py', 'run.py']
-    cfg['source_sha256'] = {p: file_hash(ROOT/p) for p in protected}
-    digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:12]
-    variant = 'baseline' if args.model == 'TQNet' else args.pyramid_variant
-    dataset = Path(args.data_path).stem
-    ident = f'{dataset}_{args.model}_{variant}_r{args.pyramid_dim}_p{args.cycle}_h{args.pred_len}_s{args.random_seed}_{digest}'
-    # Keep Windows paths short; full model/variant/config is always in config.json.
-    short = f'{dataset[:4]}_{"tq" if args.model == "TQNet" else "pyr"}_{variant[:6]}_r{args.pyramid_dim}_p{args.cycle}_h{args.pred_len}_s{args.random_seed}_{digest}'
-    return cfg, short, ident
 
 
 def atomic_torch(obj, path):
@@ -160,42 +125,15 @@ def completed_metrics(folder):
     return m
 
 
-class CalendarDataset(Dataset):
-    def __init__(self, base, full_dates, cycle):
-        self.base = base
-        # Calendar phase is deliberately restricted to verified regular hourly
-        # date grids and 24/168 periods. Irregular dates BLOCK this optional mode.
-        ns = full_dates.astype('int64').to_numpy()
-        diff = np.diff(ns)
-        if not np.all(diff == 3600*10**9) or cycle not in (24, 168):
-            raise ValueError('calendar mode requires a continuous hourly grid and cycle=24 or168; use original otherwise')
-        n = len(full_dates)
-        if base.__class__.__name__ == 'Dataset_ETT_hour':
-            starts = [0, 12*30*24-base.seq_len, 16*30*24-base.seq_len]
-        elif base.__class__.__name__ == 'Dataset_Custom':
-            starts = [0, int(n*.7)-base.seq_len, n-int(n*.2)-base.seq_len]
-        else:
-            raise ValueError('calendar mode only supports verified hourly ETT/Custom datasets')
-        self.start = starts[base.set_type]
-        self.phases = (full_dates.dt.dayofweek.to_numpy()*24+full_dates.dt.hour.to_numpy()) % cycle
+class PMBIExperiment(Exp_Basic):
+    def _build_model(self):
+        return Model(self.args).float()
 
-    def __len__(self):
-        return len(self.base)
-
-    def __getitem__(self, i):
-        *items, _ = self.base[i]
-        return (*items, torch.tensor(self.phases[self.start+i+self.base.seq_len]))
-
-
-class Exp_Pyramid(Exp_Main):
     def _get_data(self, flag):
-        dataset, loader = super()._get_data(flag)
-        if self.args.phase_mode == 'calendar':
-            dates = pd.to_datetime(pd.read_csv(inside_project(self.args.root_path)/self.args.data_path, usecols=['date'])['date'], errors='raise')
-            dataset = CalendarDataset(dataset, dates, self.args.cycle)
-            loader = DataLoader(dataset, batch_size=self.args.batch_size, shuffle=flag != 'test',
-                                drop_last=flag != 'test', num_workers=0)
-        return dataset, loader
+        return data_provider(self.args, flag)
+
+    def _select_optimizer(self):
+        return torch.optim.Adam(self.model.parameters(), lr=self.args.learning_rate)
 
     def batch(self, batch):
         x, y, _, _, phase = batch
@@ -340,8 +278,6 @@ class Exp_Pyramid(Exp_Main):
                 (folder/'DONE.flag').write_text('Verified completed checkpoint, metrics and arrays.\n', encoding='utf-8')
             return existing
         best = folder/'checkpoints'/'best.pth'
-        if self.args.pyramid_checkpoint and inside_project(self.args.pyramid_checkpoint) != best:
-            raise ValueError('Explicit checkpoint must be this exact configuration-matched best.pth')
         self.model.load_state_dict(torch.load(best, map_location=self.device, weights_only=True), strict=True)
         dataset, loader = self._get_data('test')  # FIRST test dataset access is here.
         if loader.drop_last or getattr(loader.sampler, '__class__').__name__ != 'SequentialSampler':
@@ -376,7 +312,7 @@ class Exp_Pyramid(Exp_Main):
             test_elements=count, inference_seconds=time.perf_counter()-started,
             params=sum(p.numel() for p in self.model.parameters()),
             dataset=Path(self.args.data_path).stem, pred_len=self.args.pred_len,
-            seed=self.args.random_seed, model=self.args.model, variant=self.args.pyramid_variant,
+            seed=self.args.random_seed, model=self.args.model,
             protocol='standardized space; original split/scaler; test drop_last=False; float64 streaming reduction')
         metrics.update(json.loads((folder/'TRAINED.json').read_text(encoding='utf-8')))
         atomic_json(metrics, metrics_path)
@@ -392,48 +328,53 @@ def summarize(output):
         m['run_directory'] = str(path.parent.relative_to(ROOT))
         rows.append(m)
     if rows:
-        pd.DataFrame(rows).sort_values(['dataset', 'pred_len', 'model', 'variant']).to_csv(Path(output)/'summary.csv', index=False)
+        pd.DataFrame(rows).sort_values(['dataset', 'pred_len', 'model']).to_csv(Path(output)/'summary.csv', index=False)
 
+
+def experiment_signature(args):
+    ignored = {'is_training', 'resume', 'skip_test', 'use_gpu', 'output',
+               'config', 'exp_key', 'check_config'}
+    cfg={k:v for k,v in vars(args).items() if k not in ignored}
+    data=inside_project(inside_project(args.root_path)/args.data_path)
+    if not data.is_file(): raise FileNotFoundError(f'Missing local data: {data}')
+    cfg['root_path']=inside_project(args.root_path).relative_to(ROOT).as_posix()
+    cfg['data_sha256']=file_hash(data)
+    sources = ['run.py', 'models/PMBI_Net.py', 'models/TQNet.py',
+               'exp/exp_pmbi.py', 'exp/exp_basic.py', 'data_provider/data_loader.py',
+               'data_provider/data_factory.py', 'utils/pmbi_helpers.py', 'utils/tools.py',
+               'utils/timefeatures.py']
+    cfg['source_sha256']={p:file_hash(ROOT/p) for p in sources}
+    digest=hashlib.sha256(json.dumps(cfg,sort_keys=True).encode()).hexdigest()[:12]
+    identity=f'{Path(args.data_path).stem}_{args.model}_r{args.pyramid_dim}_p{args.cycle}_h{args.pred_len}_s{args.random_seed}_{digest}'
+    return cfg, identity
 
 def run_experiment(args):
-    if args.model not in ('TQNet', 'TQNet_Pyramid'):
-        raise ValueError('Pyramid protocol only accepts TQNet or TQNet_Pyramid')
-    if args.num_workers != 0 or args.itr != 1 or args.use_multi_gpu or args.gpu != 0:
-        raise ValueError('This reproducible single-GPU protocol requires workers=0, itr=1, GPU0')
-    if not args.use_gpu:
-        raise RuntimeError('Formal pyramid experiments require CUDA GPU0; run synthetic CPU checks with check_pyramid.py')
-    if args.do_predict or args.output_attention:
-        raise ValueError('Use formal forecast/test output; decoder attention and Dataset_Pred are not supported here')
-    if args.model == 'TQNet':
-        args.pyramid_variant = 'baseline'
-    inside_project(args.root_path)
-    cfg, ident, full_ident = signature(args)
-    output = inside_project(args.pyramid_output)
-    folder = output/ident
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder/'checkpoints').mkdir(exist_ok=True)
+    cfg, identity = experiment_signature(args)
+    output = inside_project(args.output)
+    folder = output / identity
+    # Test-only must never construct a random predictor as a fallback.
+    if not args.is_training and not (folder/'checkpoints/best.pth').is_file():
+        raise FileNotFoundError(f'No best checkpoint for this configuration: {folder}/checkpoints/best.pth; no training started')
+    folder.mkdir(parents=True,exist_ok=True);(folder/'checkpoints').mkdir(exist_ok=True)
     with RunLock(folder/'run.lock'):
-        if (folder/'config.json').exists():
-            old = json.loads((folder/'config.json').read_text(encoding='utf-8'))
-            if old['signature_config'] != cfg:
-                raise ValueError('Existing output configuration mismatch; refused overwrite')
+        config_path=folder/'config.json'
+        if config_path.exists():
+            if json.loads(config_path.read_text(encoding='utf-8'))['signature_config']!=cfg:
+                raise ValueError('Existing output config mismatch; overwrite blocked')
         else:
-            atomic_json(dict(args=vars(args), signature_config=cfg, experiment_id=full_ident,
-                command_line=sys.argv, resume_policy='complete epoch boundary; partial epoch replay',
-                selection='validation batch-mean MSE only; no per-epoch test access'), folder/'config.json')
-        with open(folder/'train.log', 'a', encoding='utf-8', buffering=1) as log:
-            with contextlib.redirect_stdout(Tee(sys.stdout, log)), contextlib.redirect_stderr(Tee(sys.stderr, log)):
-                print(f'Experiment: {full_ident}\nOutput: {folder}\nCommand: {sys.argv}')
-                if completed_metrics(folder) is not None:
-                    if not (folder/'DONE.flag').exists():
-                        (folder/'DONE.flag').write_text('Verified complete result.\n', encoding='utf-8')
-                    print('SKIP: exact completed configuration.'); summarize(output); return
+            atomic_json(dict(args=vars(args),signature_config=cfg,experiment_id=identity,
+                command_line=sys.argv,resume_policy='complete epoch state; replay partial epoch',
+                selection='validation MSE only; no epoch test access'),config_path)
+        with open(folder/'train.log','a',encoding='utf-8',buffering=1) as log:
+            with contextlib.redirect_stdout(Tee(sys.stdout,log)),contextlib.redirect_stderr(Tee(sys.stderr,log)):
+                print(f'PMBI-Net experiment: {identity}\nOutput: {folder}')
                 try:
-                    exp = Exp_Pyramid(args)
-                    if args.is_training and not (folder/'TRAINED.json').exists():
-                        exp.train_isolated(folder, cfg)
-                    if not args.pyramid_skip_test:
-                        exp.evaluate_best(folder)
+                    if completed_metrics(folder) is not None:
+                        print('SKIP: matching completed checkpoint and result artifacts verified')
+                    else:
+                        exp=PMBIExperiment(args)
+                        if args.is_training and not (folder/'TRAINED.json').exists(): exp.train_isolated(folder,cfg)
+                        if not args.skip_test: exp.evaluate_best(folder)
                     summarize(output)
                 except BaseException:
                     record_failure(folder)
