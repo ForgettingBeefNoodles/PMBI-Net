@@ -8,7 +8,7 @@ PyTorch implementation of **Periodic Prior-Guided Multi-Granularity Bidirectiona
 python -m pip install -r requirements.txt
 ```
 
-Download the benchmark files from the [TQNet data source](https://github.com/ACAT-SCUT/TQNet#data-preparation) and place `PEMS03.npz`, `PEMS04.npz`, `PEMS07.npz`, `PEMS08.npz`, or `Traffic.csv` directly in `dataset/`.
+Download [`PMBI-Net-datasets-v1.zip`](https://github.com/ForgettingBeefNoodles/PMBI-Net/releases/download/pretrained-v1/PMBI-Net-datasets-v1.zip) and extract it in the repository root. It contains the exact five benchmark files used for the pretrained results. See [`dataset/README.md`](dataset/README.md) for sources and checksums.
 
 ## Training and evaluation
 
@@ -23,7 +23,7 @@ Set `--exp_key` to `<dataset>_<horizon>`. PeMS supports 12, 24, 48, and 96 steps
 
 ## Pretrained checkpoints
 
-Download `PMBI-Net-pretrained-v1.zip` from the [pretrained release](https://github.com/ForgettingBeefNoodles/PMBI-Net/releases/tag/pretrained-v1) and extract it in the repository root. Place the benchmark data in `dataset/` as above.
+Download `PMBI-Net-pretrained-v1.zip` from the [pretrained release](https://github.com/ForgettingBeefNoodles/PMBI-Net/releases/tag/pretrained-v1) and extract it in the repository root as well.
 
 ```bash
 python TestPreTrain.py --exp_key PEMS04_96
