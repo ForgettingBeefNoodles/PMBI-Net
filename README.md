@@ -21,6 +21,17 @@ python run.py --config configs/pmbi_hparams.py --exp_key PEMS04_96 --is_training
 
 Set `--exp_key` to `<dataset>_<horizon>`. PeMS supports 12, 24, 48, and 96 steps. Traffic supports 96, 192, 336, and 720 steps. Checkpoints and metrics are saved in `runs/`.
 
+## Pretrained checkpoints
+
+Download `PMBI-Net-pretrained-v1.zip` from the [pretrained release](https://github.com/ForgettingBeefNoodles/PMBI-Net/releases/tag/pretrained-v1) and extract it in the repository root. Place the benchmark data in `dataset/` as above.
+
+```bash
+python TestPreTrain.py --exp_key PEMS04_96
+python TestPreTrain.py --exp_key all --csv pretrained_results.csv
+```
+
+The archive covers all 20 PMBI-Net Full tasks for PeMS and Traffic (seed 2024). The script verifies the data and checkpoint hashes, checks the training scaler, and compares full-test MSE and MAE in standardized space against the reported run. Use `--device cpu` if needed. Minor floating-point differences across hardware are allowed.
+
 ## License and acknowledgment
 
 PMBI-Net builds on [TQNet](https://github.com/ACAT-SCUT/TQNet). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
